@@ -134,14 +134,22 @@ static int extension_matches(const char *name)
     if (!want)
         return 1;
     suffix = strrchr(name, '.');
-    if (!suffix)
+    if (!suffix || !suffix[1])
         return 0;
     suffix++;
-    while (*suffix && *want && ascii_lower(*suffix) == ascii_lower(*want)) {
-        suffix++;
-        want++;
-    }
-    return !*suffix && !*want;
+    /* The desktop needs both HTM and HTML without admitting unrelated files. */
+    do {
+        const char *got = suffix;
+        while (*got && *want && *want != ',' &&
+               ascii_lower(*got) == ascii_lower(*want)) {
+            got++;
+            want++;
+        }
+        if (!*got && (!*want || *want == ','))
+            return 1;
+        want = strchr(want, ',');
+    } while (want && *++want);
+    return 0;
 }
 
 static void go_parent(void)
@@ -390,7 +398,7 @@ int main(int argc, char **argv)
     else if (argc == 3 && !strcmp(argv[1], "--ext") && argv[2][0])
         extension = argv[2];
     else if (argc != 1) {
-        fputs("Usage: nxselect [--directory | --ext ext]\n", stderr);
+        fputs("Usage: nxselect [--directory | --ext ext[,ext...]]\n", stderr);
         return 2;
     }
     if (!getcwd(cwd, sizeof(cwd)) || !safe_path(cwd) || GrOpen() < 0)

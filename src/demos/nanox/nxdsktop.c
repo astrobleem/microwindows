@@ -41,8 +41,8 @@ Notes:
 #include <linuxmt/mem.h> 
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <errno.h>
 
-#define TEXT_Y_OFFSET_MENU     10
 #define TEXT_Y_OFFSET_TASKBAR  15
 
 
@@ -63,19 +63,25 @@ Notes:
 static int is_slow_system = 0;
 
 const char *apps[] =
-    { "About", "Help", "Calculator","Clock","Mine","Tetris","World map zoom","Terminal","View jpg as 16c", "View jpg as 8c", "View jpg as 4c", "Edit file"};
+    { "About", "Help", "Calculator","Clock","Mine","Tetris","World map zoom","Terminal","View jpg as 16c", "View jpg as 8c", "View jpg as 4c", "Edit file", "Open HTML..."};
 	
 const char *sys[] =
     { "Exit to terminal", "Restart computer","Sync disk"};
 
-#define APP_COUNT (sizeof(apps)/sizeof(apps[0]))
-#define SYS_COUNT (sizeof(sys)/sizeof(sys[0]))
+#define APP_COUNT ((int)(sizeof(apps)/sizeof(apps[0])))
+#define SYS_COUNT ((int)(sizeof(sys)/sizeof(sys[0])))
 
 /* ===== GLOBALS ===== */
 static GR_WINDOW_ID win;
 static GR_GC_ID gc_bar, gc_text;
 static int width, height;
 static int menu_open = 0;
+static int app_row_height, sys_row_height, menu_top, menu_h;
+static int nx_conn = -1;
+static int html_fd = -1;
+static char html_path[128]; /* Matches nxselect's maximum path, including NUL. */
+static unsigned html_length;
+static int html_ended, html_bad;
 static FILE *nx_fp = NULL;
 static int nx_fd = -1;
 static int nxselect_running = 0;
@@ -99,6 +105,7 @@ static int mem_valid = 0;
 static void exitwait(void)
 {
     signal(SIGCHLD, SIG_IGN);
+    if (html_fd >= 0) close(html_fd);
     GrClose();
     /*      
      * Wait for all children to exit before we do.
@@ -106,7 +113,7 @@ static void exitwait(void)
      * simultaneously with nxterm or another NX app and
      * causing bad behaviour.
      */
-    while (waitpid(-1, NULL, 0) != -1)
+    while ((int)waitpid(-1, NULL, 0) > 0)
         continue;
     exit(0);
 }
@@ -114,6 +121,7 @@ static void exitwait(void)
 /* handle SIGTERM by sending SIGTERM to all children, then wait for them to exit, then exit */
 static void sigterm(int sig)
 {
+    (void)sig;
     signal(SIGTERM, SIG_IGN);
     kill(-getpid(), SIGTERM);
     exitwait();
@@ -122,9 +130,12 @@ static void sigterm(int sig)
 /* ===== CHILD REAPER ===== */
 static void reaper(int s) 
 {
+    int saved_errno = errno;
+    (void)s;
     signal(SIGCHLD, reaper);
-    while((int)waitpid(-1, NULL, WNOHANG) > 0)
+    while ((int)waitpid(-1, NULL, WNOHANG) > 0)
         continue;
+    errno = saved_errno;
 }
 
 /* ===== DRAWING HELPERS ===== */
@@ -169,11 +180,9 @@ static void draw_taskbar(void)
 /* ===== MENU ===== */
 static void draw_menu(void)
 {
-    int mx = 0;
-    int menu_h = (APP_COUNT * MENU_ITEM_HEIGHT) +
-             (SYS_COUNT * MENU_ITEM_EXIT_HEIGHT) + 4;
-
-    int my = height - TASKBAR_HEIGHT - menu_h;
+    int mx = 0, my = menu_top;
+    int y = my;
+    int text_offset = app_row_height < 14 ? app_row_height - 2 : 14;
 
     GrSetGCForeground(gc_bar, GrGetSysColor(GR_COLOR_BTNFACE));
     GrFillRect(win, gc_bar, mx, my, MENU_WIDTH, menu_h);
@@ -181,35 +190,33 @@ static void draw_menu(void)
 
     GrSetGCForeground(gc_text, GrGetSysColor(GR_COLOR_WINDOWTEXT));
 
-    int y = my + 4 + TEXT_Y_OFFSET_MENU;
-
     /* Applications */
     for (int i = 0; i < APP_COUNT; i++) {
         GrText(win, gc_text,
-               4, y,
+               4, y + text_offset,
                (void *)apps[i],
                strlen(apps[i]),
                GR_TFASCII);
-        y += MENU_ITEM_HEIGHT;
+        y += app_row_height;
     }
 
     /* Separator line */
     GrLine(win, gc_text,
            mx + 2,
-           y - TEXT_Y_OFFSET_MENU,
+           y,
            mx + MENU_WIDTH - 2,
-           y - TEXT_Y_OFFSET_MENU);
+           y);
 
     y += 4;
 
     /* System commands (Exit, Restart, Sync & Halt) */
     for (int i = 0; i < SYS_COUNT; i++) {
         GrText(win, gc_text,
-               4, y,
+               4, y + text_offset,
                (void *)sys[i],
                strlen(sys[i]),
                GR_TFASCII);
-        y += MENU_ITEM_EXIT_HEIGHT;
+        y += sys_row_height;
     }
 }
 
@@ -354,7 +361,7 @@ void poll_for_nxmsg_result(void) /* TODO: merge with above function? nx_fp and n
 /* text text_align: 0 is center, 1 is left, 2 is right */ 
 int message_box(const char *title, const char *text, int text_align, nx_modal_cb_t cb)
 {
-    if (nxmsg_running) {
+    if (nxmsg_running || html_fd >= 0) {
         return -1;
     }
 
@@ -379,7 +386,7 @@ int message_box(const char *title, const char *text, int text_align, nx_modal_cb
 
 int file_select(nx_modal_cb_t cb)
 {
-    if (nxselect_running)
+    if (nxselect_running || html_fd >= 0)
         return -1;
 
     nx_fp = popen("nxselect", "r");
@@ -455,23 +462,92 @@ void edit_file_cb(const char *path)
     _exit(1);
 }
 
-static void handle_menu_click(int x, int y,
-                              int *need_redraw)
+/* Keep pumping Nano-X even if the picker is idle. ELKS select() may
+ * report an empty pipe readable, so set the read end nonblocking. */
+static void open_html_picker(void)
 {
-    int mx = 0;
-    int menu_h = (APP_COUNT * MENU_ITEM_HEIGHT) +
-                 (SYS_COUNT * MENU_ITEM_EXIT_HEIGHT) + 4;
+    int fd[2], child;
 
-    int my = height - TASKBAR_HEIGHT - menu_h;
+    if (html_fd >= 0 || nxselect_running || nxmsg_running || pipe(fd) < 0)
+        return;
+    if (fcntl(fd[0], F_SETFL, O_NONBLOCK) < 0) {
+        close(fd[0]);
+        close(fd[1]);
+        return;
+    }
+    child = vfork();
+    if (child == 0) {
+        close(nx_conn);
+        close(fd[0]);
+        if (fd[1] != STDOUT_FILENO) {
+            /* ELKS dup2 needs the destination explicitly closed. */
+            close(STDOUT_FILENO);
+            if (dup2(fd[1], STDOUT_FILENO) != STDOUT_FILENO)
+                _exit(127);
+            close(fd[1]);
+        }
+        execl(APP_PATH "nxselect", "nxselect", "--ext", "htm,html", (char *)0);
+        perror("nxselect");
+        _exit(127);
+    }
+    close(fd[1]);
+    if (child < 0) {
+        close(fd[0]);
+        return;
+    }
+    html_fd = fd[0];
+    html_length = html_ended = html_bad = 0;
+}
+
+static void poll_html_picker(void)
+{
+    unsigned char chunk[64];
+    int n, i;
+
+    if (html_fd < 0)
+        return;
+    n = read(html_fd, chunk, sizeof(chunk));
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+        return;
+    for (i = 0; i < n; i++) {
+        unsigned char c = chunk[i];
+        if (html_ended)
+            html_bad = 1;
+        else if (c == '\n')
+            html_ended = 1;
+        else if (c < 32 || c == 127 || html_length + 1 >= sizeof(html_path))
+            html_bad = 1;
+        else
+            html_path[html_length++] = c;
+    }
+    if (n > 0)
+        return;
+    close(html_fd);
+    html_fd = -1;
+    html_path[html_length] = '\0';
+
+    /* [] means cancel. Pass the absolute filename as one argument, not a
+     * shell command or an option. WebNX joins the existing Nano-X session. */
+    if (!n && html_ended && !html_bad && html_path[0] == '/' && vfork() == 0) {
+        close(nx_conn);
+        execl(APP_PATH "webnx", "webnx", html_path, (char *)0);
+        perror("webnx");
+        _exit(127);
+    }
+}
+
+static void handle_menu_click(int x, int y, int *need_redraw)
+{
+    int mx = 0, my = menu_top;
 
     /* ---------- Applications ---------- */
     for (int i = 0; i < APP_COUNT; i++) {
 
         if (in_rect(x, y,
                     mx,
-                    my + (i * MENU_ITEM_HEIGHT),
+                    my + (i * app_row_height),
                     MENU_WIDTH,
-                    MENU_ITEM_HEIGHT))
+                    app_row_height))
         {
             char cmd[64];
 
@@ -499,6 +575,10 @@ static void handle_menu_click(int x, int y,
                 if (!nxselect_running) {
                     file_select(edit_file_cb);
                 }
+
+            } else if (!strcmp(apps[i], "Open HTML...")) {
+
+                open_html_picker();
 
             } else if (!strcmp(apps[i], "About")) {
 
@@ -545,15 +625,15 @@ static void handle_menu_click(int x, int y,
     }
 
     /* ---------- System items ---------- */
-    int sys_y = my + (APP_COUNT * MENU_ITEM_HEIGHT) + 4;
+    int sys_y = my + (APP_COUNT * app_row_height) + 4;
 
     for (int i = 0; i < SYS_COUNT; i++) {
 
         if (in_rect(x, y,
                     mx,
-                    sys_y + (i * MENU_ITEM_EXIT_HEIGHT),
+                    sys_y + (i * sys_row_height),
                     MENU_WIDTH,
-                    MENU_ITEM_EXIT_HEIGHT))
+                    sys_row_height))
         {
             if (!strcmp(sys[i], "Exit to terminal")) {
                 sigterm(SIGTERM);
@@ -611,7 +691,8 @@ int main(int argc, char *argv[])
     signal(SIGHUP, SIG_IGN);
     setsid(); 
 
-    if (GrOpen() < 0) {
+    nx_conn = GrOpen();
+    if (nx_conn < 0) {
         fprintf(stderr,"nxdsktop: cannot open Nano-X\n");
         return 1;
     }
@@ -620,6 +701,16 @@ int main(int argc, char *argv[])
     GrGetScreenInfo(&si);
     width = si.cols;
     height = si.rows;
+    app_row_height = MENU_ITEM_HEIGHT;
+    sys_row_height = MENU_ITEM_EXIT_HEIGHT;
+    if (APP_COUNT * app_row_height + SYS_COUNT * sys_row_height + 4 >
+        height - TASKBAR_HEIGHT) {
+        /* Fit every Start entry on a 200-line desktop. */
+        app_row_height = sys_row_height =
+            (height - TASKBAR_HEIGHT - 4) / (APP_COUNT + SYS_COUNT);
+    }
+    menu_h = APP_COUNT * app_row_height + SYS_COUNT * sys_row_height + 4;
+    menu_top = height - TASKBAR_HEIGHT - menu_h;
 
     win = GrNewWindowEx(GR_WM_PROPS_NODECORATE,"stmenu",
             GR_ROOT_WINDOW_ID,0,0,width,height,GR_COLOR_LIGHTSKYBLUE);
@@ -657,12 +748,7 @@ int main(int argc, char *argv[])
 
             case GR_EVENT_TYPE_BUTTON_DOWN: {
 
-                int mx = 0;
-				int menu_h =
-					(APP_COUNT * MENU_ITEM_HEIGHT) +
-					(SYS_COUNT * MENU_ITEM_EXIT_HEIGHT) + 4;
-
-                int my = height - TASKBAR_HEIGHT - menu_h;
+                int mx = 0, my = menu_top;
 
                 int start_btn =
                     in_rect(ev.button.x,ev.button.y,
@@ -745,6 +831,8 @@ int main(int argc, char *argv[])
             	nxmsg_cb(buf);
 			nxmsg_cb = NULL;
 		}
+
+        poll_html_picker();
 
         /* ===== STATUS TIMER (18s first time, then 10s) ===== */
         time_t now = time(NULL);
