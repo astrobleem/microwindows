@@ -41,8 +41,7 @@
 #define VISIBLE_ROWS     10
 
 /* Window placement */
-#define WIN_CENTER_X_OFFSET   (-40)
-#define WIN_CENTER_Y_OFFSET   (0)
+#define WM_SPACE             32
 
 /* ---------- Colors ---------- */
 
@@ -87,6 +86,8 @@ static int file_count;
 static int selected_index = -1;
 static int scroll_offset = 0;
 static int accepted = 0;
+static int folder_mode;
+static const char *extension;
 
 /* Layout cache */
 static int g_list_top;
@@ -107,10 +108,40 @@ static void safe_strcpy(char *d, const char *s, int n)
     d[n - 1] = 0;
 }
 
-static void path_join(const char *a, const char *b,
-                      char *out, int n)
+/* A path on stdout must be a whole line, never a truncated guess. */
+static int safe_path(const char *path)
 {
-    snprintf(out, n, "%s/%s", a, b);
+    for (; *path; path++)
+        if ((unsigned char)*path < 32 || *path == 127)
+            return 0;
+    return 1;
+}
+
+static int path_join(const char *a, const char *b, char *out, int n)
+{
+    int len = snprintf(out, n, "%s%s%s", a, strcmp(a, "/") ? "/" : "", b);
+    return len >= 0 && len < n && safe_path(out);
+}
+
+static int ascii_lower(int c)
+{
+    return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+static int extension_matches(const char *name)
+{
+    const char *suffix, *want = extension;
+    if (!want)
+        return 1;
+    suffix = strrchr(name, '.');
+    if (!suffix)
+        return 0;
+    suffix++;
+    while (*suffix && *want && ascii_lower(*suffix) == ascii_lower(*want)) {
+        suffix++;
+        want++;
+    }
+    return !*suffix && !*want;
 }
 
 static void go_parent(void)
@@ -151,11 +182,15 @@ static void load_directory(const char *path)
         if (!strcmp(e->d_name,".") || !strcmp(e->d_name,".."))
             continue;
 
+        if (strlen(e->d_name) >= MAX_NAME_LEN ||
+            !path_join(path, e->d_name, full, sizeof(full)) ||
+            stat(full, &st) != 0)
+            continue;
+        if (!S_ISDIR(st.st_mode) &&
+            (folder_mode || !S_ISREG(st.st_mode) || !extension_matches(e->d_name)))
+            continue;
         safe_strcpy(file_list[file_count], e->d_name, MAX_NAME_LEN);
-        path_join(path, e->d_name, full, sizeof(full));
-
-        file_is_dir[file_count++] =
-            (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
+        file_is_dir[file_count++] = S_ISDIR(st.st_mode);
     }
     closedir(d);
 }
@@ -170,7 +205,7 @@ static void compute_layout(void)
     ok_y = win_height - ok_h - MARGIN;
 
     g_list_top = MARGIN + 20;
-    g_visible_rows = VISIBLE_ROWS;
+    g_visible_rows = (ok_y - MARGIN - g_list_top) / (ITEM_HEIGHT + ITEM_SPACING);
     g_page_size = g_visible_rows - 1;
 
     g_list_height = g_visible_rows * (ITEM_HEIGHT + ITEM_SPACING);
@@ -266,12 +301,18 @@ static void handle_ok_click(void)
 {
     char full[MAX_PATH_LEN];
 
+    if (folder_mode) {
+        printf("%s\n", cwd);
+        accepted = 1;
+        return;
+    }
     if (selected_index < 0)
         return;
     if (file_is_dir[selected_index])
         return;
 
-    path_join(cwd, file_list[selected_index], full, sizeof(full));
+    if (!path_join(cwd, file_list[selected_index], full, sizeof(full)))
+        return;
     printf("%s\n", full);
     fflush(stdout);
     accepted = 1;
@@ -283,7 +324,7 @@ static void handle_list_click(int x, int y)
 
     if (x < MARGIN || x > MARGIN + g_list_width)
         return;
-    if (y < g_list_top)
+    if (y < g_list_top || y >= g_list_top + g_list_height)
         return;
 
     row = (y - g_list_top) / (ITEM_HEIGHT + ITEM_SPACING);
@@ -299,7 +340,8 @@ static void handle_list_click(int x, int y)
 
     if (file_is_dir[idx]) {
         char tmp[MAX_PATH_LEN];
-        path_join(cwd, file_list[idx], tmp, sizeof(tmp));
+        if (!path_join(cwd, file_list[idx], tmp, sizeof(tmp)))
+            return;
         safe_strcpy(cwd, tmp, MAX_PATH_LEN);
         load_directory(cwd);
     } else {
@@ -337,32 +379,50 @@ static void set_title(GR_WINDOW_ID win, const char *title)
 
 /* ---------- Main ---------- */
 
-int main(void)
+int main(int argc, char **argv)
 {
     GR_EVENT ev;
     GR_SCREEN_INFO si;
     int running = 1;
 
-    getcwd(cwd, sizeof(cwd));
-
-    GrOpen();
+    if (argc == 2 && !strcmp(argv[1], "--directory"))
+        folder_mode = 1;
+    else if (argc == 3 && !strcmp(argv[1], "--ext") && argv[2][0])
+        extension = argv[2];
+    else if (argc != 1) {
+        fputs("Usage: nxselect [--directory | --ext ext]\n", stderr);
+        return 2;
+    }
+    if (!getcwd(cwd, sizeof(cwd)) || !safe_path(cwd) || GrOpen() < 0)
+        return 1;
     GrGetScreenInfo(&si);
+    if (si.cols < 176 || si.rows < 128) {
+        GrClose();
+        return 1;
+    }
+    if (win_width > si.cols - 8)
+        win_width = si.cols - 8;
+    if (win_height > si.rows - WM_SPACE)
+        win_height = si.rows - WM_SPACE;
+    compute_layout();
 
+    /* Let NanoWM supply the frame without unmapping a client border. */
     win = GrNewWindow(GR_ROOT_WINDOW_ID,
-        (si.cols-win_width)/2 + WIN_CENTER_X_OFFSET,
-        (si.rows-win_height)/2 + WIN_CENTER_Y_OFFSET,
+        (si.cols-win_width)/2, (si.rows-win_height)/2,
         win_width, win_height,
-        1, EGA_DGRAY, EGA_BLACK);
+        0, EGA_DGRAY, EGA_BLACK);
 
-	set_title(win, "Select File");
+	set_title(win, folder_mode ? "Select Folder" : "Select File");
     gc = GrNewGC();
 
     GrSelectEvents(win,
         GR_EVENT_MASK_EXPOSURE |
         GR_EVENT_MASK_BUTTON_DOWN |
+        GR_EVENT_MASK_KEY_DOWN |
         GR_EVENT_MASK_CLOSE_REQ);
 
     GrMapWindow(win);
+    GrSetFocus(win);
     load_directory(cwd);
 
     while (running) {
@@ -376,13 +436,16 @@ int main(void)
                 ev.button.y >= ok_y && ev.button.y <= ok_y+ok_h)
             {
                 handle_ok_click();
-                running = 0;
+                running = !accepted;
             }
             else if (ev.button.x >= win_width-SCROLL_WIDTH-MARGIN &&
+                     ev.button.y >= g_list_top &&
                      ev.button.y < g_list_top + SCROLL_WIDTH) {
                 scroll_page_up();
             }
-            else if (ev.button.x >= win_width-SCROLL_WIDTH-MARGIN) {
+            else if (ev.button.x >= win_width-SCROLL_WIDTH-MARGIN &&
+                     ev.button.y >= g_list_top + g_list_height - SCROLL_WIDTH &&
+                     ev.button.y < g_list_top + g_list_height) {
                 scroll_page_down();
             }
             else {
@@ -390,7 +453,16 @@ int main(void)
             }
             draw_window();
         }
-        else if (ev.type == GR_EVENT_TYPE_CLOSE_REQ)
+        else if (ev.type == GR_EVENT_TYPE_KEY_DOWN) {
+            if (ev.keystroke.ch == MWKEY_ESCAPE)
+                running = 0;
+            else if (ev.keystroke.ch == MWKEY_ENTER) {
+                handle_ok_click();
+                running = !accepted;
+            }
+        }
+        else if (ev.type == GR_EVENT_TYPE_CLOSE_REQ ||
+                 ev.type == GR_EVENT_TYPE_ERROR)
             running = 0;
     }
 
