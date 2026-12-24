@@ -919,6 +919,67 @@ GrReadAreaWrapper(void *r)
 #endif
 }
 
+/* The whole visible source is validated before status/pixel output. */
+static void
+GrCapturePixelsWrapper(void *r)
+{
+    nxCapturePixelsReq *req = r;
+    unsigned short bytes = 0;
+#if ELKS && !MW_FEATURE_AREAS
+    GR_WINDOW *wp;
+    GR_GC *gc;
+    PSD psd;
+    unsigned char row[320];
+    unsigned pitch;
+    int x, y, i, j;
+    long sx, sy;
+    if (req->hilength || GetReqLen(req) != sizeof(*req))
+        goto refuse;
+    if (req->width <= 0 || req->width > 640 || req->height <= 0 ||
+        req->height > 480 || req->x < 0 || req->y < 0)
+        goto refuse;
+    pitch = (req->width + 1) / 2;
+    if ((unsigned)req->height > 16384u / pitch)
+        goto refuse;
+    wp = GsFindWindow(req->drawid);
+    gc = GsFindGC(req->gcid);
+    if (!wp || !gc || gc->owner != curclient || gc->regionid ||
+        !wp->realized || !wp->output || !rootwp ||
+        (wp != rootwp && wp->owner != curclient) ||
+        wp->psd != rootwp->psd || !GsCompactReadbackAvailable(wp->psd) ||
+        req->x > wp->width || req->width > wp->width - req->x ||
+        req->y > wp->height || req->height > wp->height - req->y)
+        goto refuse;
+    sx = (long)wp->x + req->x;
+    sy = (long)wp->y + req->y;
+    if (sx < 0 || sy < 0 || sx + req->width > wp->psd->xvirtres ||
+        sy + req->height > wp->psd->yvirtres ||
+        !GsCompactVisibleRect(wp, sx, sy, sx + req->width, sy + req->height))
+        goto refuse;
+    x = (int)sx;
+    y = (int)sy;
+    bytes = pitch * req->height;
+    psd = wp->psd;
+    GdCheckCursor(psd, x, y, x + req->width - 1, y + req->height - 1);
+    if (GsWriteType(current_fd, GrNumCapturePixels) < 0 ||
+        GsWrite(current_fd, &bytes, sizeof(bytes)) < 0)
+        goto finish;
+    for (j = 0; j < req->height; j++) {
+        memset(row, 0, pitch);
+        for (i = 0; i < req->width; i++)
+            row[i / 2] |= (psd->ReadPixel(psd, x + i, y + j) & 15) << ((i & 1) ? 0 : 4);
+        if (GsWrite(current_fd, row, pitch) < 0)
+            goto finish;
+    }
+finish:
+    GdFixCursor(psd);
+    return;
+refuse:
+#endif
+    if (GsWriteType(current_fd, GrNumCapturePixels) >= 0)
+        GsWrite(current_fd, &bytes, sizeof(bytes));
+}
+
 /* FIXME: fails with size > 64k if sizeof(int) == 2*/
 static void
 GrAreaWrapper(void *r)
@@ -1808,6 +1869,7 @@ static const struct GrFunction GrFunctions[] = {
 	/* 123 */ {GrCreateFontFromBufferWrapper, "GrCreateFontFromBuffer"},
 	/* 124 */ {GrCopyFontWrapper, "GrCopyFont"},
 	/* 125 */ {GrDrawImagePartToFitWrapper, "GrDrawImagePartToFit"},
+	/* 126 */ {GrCapturePixelsWrapper, "GrCapturePixels"},
 };
 
 void

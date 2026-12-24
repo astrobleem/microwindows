@@ -566,5 +566,10 @@ void MwExitVt(void);
 extern int mwvterm;
 #endif /* VTSWITCH*/
 
+#if ELKS && !MW_FEATURE_AREAS
+int GsCompactReadbackAvailable(PSD psd);
+int GsCompactVisibleRect(GR_WINDOW *wp, long x1, long y1, long x2, long y2);
+#endif
+
 #endif /* _SERV_H*/
 /* vim: set ts=8: */

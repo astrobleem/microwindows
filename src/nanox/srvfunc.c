@@ -932,8 +932,8 @@ GrCopyGC(GR_GC_ID gc)
 #if ELKS && !MW_FEATURE_AREAS
 /* Compact readback is limited to indexed hardware with a reserved refusal
  * value.  Reject window borders and occlusion, not merely hidden interiors. */
-static int
-CompactReadbackAvailable(PSD psd)
+int
+GsCompactReadbackAvailable(PSD psd)
 {
     return psd && psd->ReadPixel && psd->pixtype == MWPF_PALETTE &&
            (psd->ncolors == 2 || psd->ncolors == 4 || psd->ncolors == 16);
@@ -950,8 +950,8 @@ ReadbackOverlap(GR_WINDOW *wp, long x1, long y1, long x2, long y2)
            x2 > left && y2 > top;
 }
 
-static int
-CompactVisibleRect(GR_WINDOW *wp, long x1, long y1, long x2, long y2)
+int
+GsCompactVisibleRect(GR_WINDOW *wp, long x1, long y1, long x2, long y2)
 {
     GR_WINDOW *p, *s;
     for (s = wp->children; s; s = s->siblings)
@@ -1002,8 +1002,8 @@ GrGetGCInfo(GR_GC_ID gc, GR_GC_INFO *gcip)
 	gcip->gcid = gc;
 	gcip->mode = gcp->mode;
 #if ELKS && !MW_FEATURE_AREAS
-    if (rootwp && CompactReadbackAvailable(rootwp->psd))
-        gcip->mode |= GR_MODE_HAVE_READPIXEL;
+    if (rootwp && GsCompactReadbackAvailable(rootwp->psd))
+        gcip->mode |= GR_MODE_HAVE_READPIXEL | GR_MODE_HAVE_CAPTUREPIXELS;
 #endif
 	gcip->region = gcp->regionid;
 	gcip->xoff = gcp->xoff;
@@ -2378,7 +2378,7 @@ GrSetGCMode(GR_GC_ID gc, int mode)
 
 	SERVER_LOCK();
 
-	mode &= ~GR_MODE_HAVE_READPIXEL; /* query-only capability */
+	mode &= ~(GR_MODE_HAVE_READPIXEL | GR_MODE_HAVE_CAPTUREPIXELS); /* query-only capability */
 
 	gcp = GsFindGC(gc);
 	if (!gcp || gcp->mode == mode) {
@@ -3209,14 +3209,14 @@ GrReadArea(GR_DRAW_ID id, GR_COORD x, GR_COORD y, GR_SIZE width,
     wp = GsFindWindow(id);
     if (!wp || !wp->realized || !wp->output || !rootwp ||
         (wp != rootwp && wp->owner != curclient) ||
-        wp->psd != rootwp->psd || !CompactReadbackAvailable(wp->psd) ||
+        wp->psd != rootwp->psd || !GsCompactReadbackAvailable(wp->psd) ||
         x >= wp->width || y >= wp->height)
         goto done;
     sx = (long)wp->x + x;
     sy = (long)wp->y + y;
     if (sx < 0 || sy < 0 || sx >= wp->psd->xvirtres || sy >= wp->psd->yvirtres)
         goto done;
-    if (wp != rootwp && !CompactVisibleRect(wp, sx, sy, sx + 1, sy + 1))
+    if (wp != rootwp && !GsCompactVisibleRect(wp, sx, sy, sx + 1, sy + 1))
         goto done;
     GdReadArea(wp->psd, (GR_COORD)sx, (GR_COORD)sy, 1, 1, pixels);
     if (*pixels >= wp->psd->ncolors)

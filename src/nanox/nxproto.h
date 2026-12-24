@@ -1397,4 +1397,11 @@ typedef struct {
 	IDTYPE	imageid;
 } nxDrawImagePartToFitReq;
 
-#define GrTotalNumCalls         126
+#define GrNumCapturePixels 126
+typedef struct {
+    BYTE8 reqType, hilength;
+    UINT16 length;
+    IDTYPE drawid, gcid;
+    INT16 x,y,width,height;
+} nxCapturePixelsReq;
+#define GrTotalNumCalls         127

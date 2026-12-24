@@ -100,6 +100,7 @@ typedef struct {
 #define GR_MODE_DRAWMASK	0x00FF
 #define GR_MODE_EXCLUDECHILDREN	0x0100		/* exclude children on clip*/
 #define GR_MODE_HAVE_READPIXEL	0x1000		/* compact one-pixel ReadArea supported; query only */
+#define GR_MODE_HAVE_CAPTUREPIXELS 0x4000 /* compact packed rectangle capture; query only */
 
 /* Line modes */
 #define GR_LINE_SOLID           MWLINE_SOLID
@@ -1138,6 +1139,16 @@ typedef struct {                                /* Init to: */
 #define ACCESS_PER_THREAD_DATA()
 #define INIT_PER_THREAD_DATA()
 #endif
+
+/* Packed indexed pixels, high nibble first, odd rows have a zero
+ * low nibble. Negotiate GR_MODE_HAVE_CAPTUREPIXELS first. The server
+ * validates the whole visible source before sending rows. A broken
+ * connection can produce a partial stream: stage rows until success.
+ * The callback must not reenter Nano-X while the connection is locked. */
+typedef void (*GR_CAPTURE_CALLBACK)(void *ctx, unsigned int row,
+                                   const unsigned char *packed, unsigned int len);
+int GrCapturePixels(GR_DRAW_ID id, GR_GC_ID gc, GR_COORD x, GR_COORD y,
+                    GR_SIZE width, GR_SIZE height, GR_CAPTURE_CALLBACK row, void *ctx);
 
 #endif /* _NANO_X_H*/
 /* vim: set ts=8: */
