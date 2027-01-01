@@ -1265,6 +1265,14 @@ GdBitmap(PSD psd, MWCOORD x, MWCOORD y, MWCOORD width, MWCOORD height, const MWI
 
 	/* try finding blitter, else fallback to drawing point by point*/
 	convblit = GdFindConvBlit(psd, MWIF_MONOWORDMSB, MWROP_COPY);
+#if ELKS
+    /* The planar screen hook is deliberately bitmap-only.  Other core
+     * font/image conversions keep their established selection and all
+     * non-solid/non-COPY drawing keeps the point fallback. */
+    if ((psd->flags & PSF_SCREEN) && psd->planes == 4 &&
+        gr_mode == MWROP_COPY && gr_fillmode == MWFILL_SOLID)
+        convblit = psd->BlitCopyMaskMonoWordMSB;
+#endif
 	if (!convblit) {
 		GdBitmapByPoint(psd, x, y, width, height, imagebits, -1);
 		return;

@@ -176,6 +176,43 @@ vga_drawvertline(PSD psd, MWCOORD x, MWCOORD y1, MWCOORD y2, MWPIXELVAL c)
 	DRAWOFF;
 }
 
+#if ELKS
+/* The conversion engine hands us a clipped rectangle; srcx may start
+ * in the middle of a word. Change the VGA bit mask once per touched byte. */
+static void vga_wordmask(PSD psd, PMWBLITPARMS g)
+{
+    const unsigned char *row=(const unsigned char *)g->data+
+        (unsigned)g->srcy*g->src_pitch;
+    FARADDR adr=(FARADDR)SCREENBASE+(unsigned)g->dsty*BYTESPERLINE+(g->dstx>>3);
+    int y;
+    if(g->width<=0||g->height<=0)return;
+    /* The engine leaves non-COPY and patterned fills on its old path. */
+    if(g->usebg)
+        psd->FillRect(psd,g->dstx,g->dsty,g->dstx+g->width-1,
+            g->dsty+g->height-1,g->bg_pixelval);
+    DRAWON;
+    set_op(mode_table[gr_mode]);
+    set_color(g->fg_pixelval);
+    select_mask();
+    for(y=0;y<g->height;y++,row+=g->src_pitch,adr+=BYTESPERLINE) {
+        const MWIMAGEBITS *words=(const MWIMAGEBITS *)row;
+        FARADDR dst=adr;
+        unsigned sx=g->srcx, left=g->width, lane=g->dstx&7;
+        while(left) {
+            unsigned take=8-lane, shift=sx&15, bits, maskres;
+            if(take>left)take=left;
+            bits=((unsigned)words[sx>>4]<<shift)&0xffffu;
+            if(shift+take>16)
+                bits|=(unsigned)words[(sx>>4)+1]>>(16-shift);
+            maskres=(bits>>(8+lane)) & ((0xffu>>lane) & (0xffu<<(8-lane-take)));
+            if(maskres){set_mask(maskres);RMW_FP(dst);}
+            sx+=take;left-=take;lane=0;dst++;
+        }
+    }
+    DRAWOFF;
+}
+#endif
+
 static SUBDRIVER vgaplan4_none = {
 	vga_drawpixel,
 	vga_readpixel,
@@ -187,7 +224,11 @@ static SUBDRIVER vgaplan4_none = {
 	NULL,       /* FrameStretchBlit*/
 	0, //linear4_convblit_copy_mask_mono_byte_msb,
 	NULL,       /* BlitCopyMaskMonoByteLSB*/
+#if ELKS
+    vga_wordmask, /* BlitCopyMaskMonoWordMSB */
+#else
 	NULL,       /* BlitCopyMaskMonoWordMSB*/
+#endif
 	NULL,       /* BlitBlendMaskAlphaByte*/
 	NULL,       /* BlitCopyRGBA8888*/
 	NULL,       /* BlitSrcOverRGBA8888*/

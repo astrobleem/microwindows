@@ -83,6 +83,14 @@ GdFindConvBlit(PSD psd, MWIMGDATFMT data_format, int op)
 		break;
 	}
 #endif
+#if ELKS
+    /* Planar screen word-mask acceleration is selected only by GdBitmap.
+     * Keep the original conversion path for core fonts and images: opaque
+     * strings clear their background once, not once per glyph. */
+    if ((psd->flags & PSF_SCREEN) && psd->planes == 4 &&
+        convblit == psd->BlitCopyMaskMonoWordMSB)
+        return NULL;
+#endif
 	return convblit;
 }
 
